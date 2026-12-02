@@ -589,6 +589,143 @@ def _(ctx):
     return ok(v in ("ON", "1"), f"skip_name_resolve={v}")
 
 
+
+# ------------------------------------------------- finding metadata
+# severity, description (why it matters), remediation (how to fix; str or per-edition dict)
+CRIT, HIGH, MED, LOW, INFO = "Critical", "High", "Medium", "Low", "Info"
+SEV_ORDER = {CRIT: 0, HIGH: 1, MED: 2, LOW: 3, INFO: 4}
+
+_CNF = "in the [mysqld] section of my.cnf / mariadb.cnf, then restart the server"
+
+META = {
+    "1.1": (MED, "Database files on the system partition can fill the root filesystem, crash the OS and let a "
+                 "runaway database or log growth take the host down.",
+            "Stop the server, move datadir to a dedicated partition/volume, set datadir to the new path "
+            + _CNF + ". Preserve ownership (mysql:mysql) and SELinux/AppArmor contexts."),
+    "1.2": (HIGH, "If the daemon runs as root, any SQL-level file or UDF abuse becomes a full host compromise.",
+            "Create/use a dedicated unprivileged account (mysql) and set user=mysql " + _CNF + ". "
+            "Do not start mysqld/mariadbd as root."),
+    "1.3": (MED, "~/.mysql_history stores every statement typed in the client, including passwords in "
+                 "CREATE USER / SET PASSWORD statements.",
+            "rm ~/.mysql_history && ln -s /dev/null ~/.mysql_history for each user (also export MYSQL_HISTFILE=/dev/null)."),
+    "1.4": (HIGH, "The MYSQL_PWD environment variable exposes the database password to any user who can read "
+                  "process environments (/proc/<pid>/environ).",
+            "Stop using MYSQL_PWD. Use a protected option file (~/.my.cnf, mode 600) or mysql_config_editor instead."),
+    "1.5": (MED, "An interactive shell on the mysql OS account lets an attacker who compromises the service "
+                 "log in and pivot.",
+            "usermod -s /sbin/nologin mysql  (or /bin/false)."),
+    "1.6": (HIGH, "A MYSQL_PWD export in a shell profile stores the database password in clear text.",
+            "Remove MYSQL_PWD from .bashrc/.profile/.bash_profile and rotate the exposed password."),
+    "1.7": (HIGH, "A group/world-accessible datadir lets local users read table files and bypass SQL privileges.",
+            "chmod 750 <datadir> (CIS: 700 for the directory contents) and chown -R mysql:mysql <datadir>."),
+    "1.8": (MED, "Binary logs contain all data changes; loose permissions leak data to local users.",
+            "chmod 660 <log_bin_basename>.* ; chown mysql:mysql <log_bin_basename>.*"),
+    "1.9": (MED, "The error log can reveal hostnames, usernames and query fragments.",
+            "chmod 640 <log_error>; chown mysql:adm (or mysql:mysql) <log_error>."),
+    "1.10": (LOW, "The slow query log contains full query text, which may include sensitive data.",
+             "chmod 660 <slow_query_log_file>; chown mysql:mysql <slow_query_log_file>."),
+    "1.11": (MED, "The general log records every statement, including credentials in plain text.",
+             "Keep general_log=OFF in production; if enabled: chmod 660 <general_log_file>; chown mysql:mysql."),
+    "1.12": (HIGH, "A readable TLS private key lets any local user impersonate the server or decrypt traffic.",
+             "chmod 400 <ssl_key>; chown mysql:mysql <ssl_key>."),
+    "1.13": (MED, "A writable plugin directory lets a local attacker drop a malicious plugin/UDF and run code "
+                  "as the database user.",
+             "chmod 755 <plugin_dir>; chown root:root (or mysql:mysql) <plugin_dir>; ensure it is not group/world writable."),
+
+    "2.1": (INFO, "Unsupported or unpatched releases carry known, publicly exploitable vulnerabilities.",
+            "Compare the version against the vendor's supported releases and apply the latest security patch "
+            "release (MariaDB: mariadb.org/about/#maintenance-policy, MySQL: dev.mysql.com/doc/refman/en/policy)."),
+    "2.2": (LOW, "The default 'test' database is world-accessible to anonymous/all users and is a common foothold.",
+            "DROP DATABASE test;  and remove any grants on test.* : DELETE FROM mysql.db WHERE Db LIKE 'test%'; FLUSH PRIVILEGES;"),
+    "2.3": (HIGH, "LOAD DATA LOCAL INFILE lets a malicious/compromised server (or SQL injection) read client files.",
+            "Set local_infile=0 " + _CNF + ". At runtime: SET GLOBAL local_infile=0;"),
+    "2.4": (CRIT, "--skip-grant-tables disables all authentication; anyone can connect with full privileges.",
+            "Remove skip-grant-tables (and skip_grant_tables=1) from every config file and restart the server."),
+    "2.5": (MED, "Symbolic links let table files point outside the datadir, enabling file overwrite attacks.",
+            "Set skip_symbolic_links=YES " + _CNF + "."),
+    "2.6": (MED, "The daemon_memcached plugin exposes data over the unauthenticated memcached protocol.",
+            "UNINSTALL PLUGIN daemon_memcached;  and drop the innodb_memcache schema if unused."),
+    "2.7": (HIGH, "An empty secure_file_priv allows LOAD_FILE/SELECT INTO OUTFILE anywhere the daemon can write.",
+            "Set secure_file_priv=/var/lib/mysql-files (an existing, dedicated, mysql-owned directory) " + _CNF + "."),
+    "2.8": (MED, "Without strict mode the server silently truncates or coerces invalid data, causing integrity "
+                 "problems and masking injection-driven errors.",
+            "SET GLOBAL sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL_TABLES');  and persist sql_mode=... " + _CNF + "."),
+    "2.9": (LOW, "Without NO_AUTO_CREATE_USER, GRANT can silently create accounts with no password.",
+            "Add NO_AUTO_CREATE_USER to sql_mode (not applicable on MySQL 8.0+, where it is always on)."),
+
+    "3.1": (HIGH, "Non-admin users with write access to the mysql schema can modify accounts and privileges.",
+            "REVOKE ALL ON mysql.* FROM '<user>'@'<host>';  keep mysql.* restricted to administrators."),
+    "3.2": (HIGH, "FILE privilege allows reading/writing server files (LOAD_FILE, INTO OUTFILE) as the daemon user.",
+            "REVOKE FILE ON *.* FROM '<user>'@'<host>';"),
+    "3.3": (MED, "PROCESS privilege exposes every session's running statements, including sensitive literals.",
+            "REVOKE PROCESS ON *.* FROM '<user>'@'<host>';  (MariaDB 10.5+: also review CONNECTION ADMIN)."),
+    "3.4": (HIGH, "SUPER bypasses many safeguards (read_only, kill any thread, change global settings).",
+            "REVOKE SUPER ON *.* FROM '<user>'@'<host>';  grant only the specific dynamic privileges needed."),
+    "3.5": (HIGH, "SHUTDOWN lets a user stop the server (denial of service).",
+            "REVOKE SHUTDOWN ON *.* FROM '<user>'@'<host>';"),
+    "3.6": (HIGH, "CREATE USER lets an account mint new accounts and escalate privileges.",
+            "REVOKE CREATE USER ON *.* FROM '<user>'@'<host>';"),
+    "3.7": (HIGH, "GRANT OPTION lets a user pass its privileges on to others, defeating least privilege.",
+            "REVOKE GRANT OPTION ON *.* FROM '<user>'@'<host>';  (also on mysql.db / specific schemas)."),
+    "3.8": (MED, "REPLICATION SLAVE allows streaming the full binary log, i.e. a copy of all data changes.",
+            "REVOKE REPLICATION SLAVE ON *.* FROM '<user>'@'<host>';  keep it only on dedicated replication accounts."),
+    "3.9": (MED, "Grants on every database ('%' / '*') violate least privilege and expose all schemas.",
+            "Replace wildcard grants with per-schema grants: REVOKE ... ON `%`.*; GRANT ... ON `app_db`.* TO ..."),
+
+    "4.1": (MED, "Without an error log, startup problems, crashes and attack indicators go unrecorded.",
+            "Set log_error=/var/log/mysql/error.log " + _CNF + " (directory must be writable by mysql)."),
+    "4.2": (LOW, "Logs on the system partition can fill the root filesystem and stop the host.",
+            "Place logs on a separate partition and set log_error / log_bin / slow_query_log_file accordingly."),
+    "4.3": (LOW, "With minimal verbosity, warnings such as denied connections and aborted sessions are not logged.",
+            {"mariadb": "SET GLOBAL log_warnings=2;  persist log_warnings=2 " + _CNF + ".",
+             "mysql": "SET GLOBAL log_error_verbosity=2;  persist it " + _CNF + " (MySQL < 5.7: log_warnings=2)."}),
+    "4.4": (MED, "Without an audit plugin there is no record of who connected and which statements they ran.",
+            {"mariadb": "INSTALL SONAME 'server_audit'; SET GLOBAL server_audit_logging=ON; "
+                        "SET GLOBAL server_audit_events='CONNECT,QUERY_DDL'; persist these settings.",
+             "mysql": "Enable an audit plugin (MySQL Enterprise Audit, Percona audit_log, or MariaDB server_audit "
+                      "compiled for your build) and log connections and DDL/DCL."}),
+
+    "5.1": (CRIT, "Accounts with empty passwords can be used by anyone who can reach the server.",
+            "ALTER USER '<user>'@'<host>' IDENTIFIED BY '<strong password>';  or lock/drop the account."),
+    "5.2": (LOW, "Without password expiry, stolen credentials stay valid indefinitely.",
+            {"mariadb": "SET GLOBAL default_password_lifetime=90; (MariaDB 10.4.3+) or "
+                        "ALTER USER ... PASSWORD EXPIRE INTERVAL 90 DAY;",
+             "mysql": "SET PERSIST default_password_lifetime=90;  or ALTER USER ... PASSWORD EXPIRE INTERVAL 90 DAY;"}),
+    "5.3": (MED, "Without password-strength enforcement users can choose trivially guessable passwords.",
+            {"mariadb": "INSTALL SONAME 'simple_password_check';  (or cracklib_password_check) and set "
+                        "simple_password_check_minimal_length=14.",
+             "mysql": "INSTALL COMPONENT 'file://component_validate_password'; (8.0+) or "
+                      "INSTALL PLUGIN validate_password SONAME 'validate_password.so'; (5.7)  then set policy=MEDIUM or STRONG."}),
+    "5.4": (HIGH, "A '%' host lets the account log in from anywhere, greatly widening the attack surface.",
+            "RENAME USER '<user>'@'%' TO '<user>'@'<specific host or subnet>';  or recreate it bound to a host."),
+    "5.5": (HIGH, "Anonymous accounts allow login without a username and are a classic brute-force entry point.",
+            "DROP USER ''@'<host>';  for each anonymous account."),
+    "5.6": (HIGH, "The pre-4.1 password hash is trivially crackable.",
+            "Set old_passwords=0 " + _CNF + ", then reset each affected account's password."),
+
+    "6.1": (HIGH, "Without TLS, credentials and data cross the network in clear text.",
+            "Configure ssl_ca, ssl_cert and ssl_key " + _CNF + " (MariaDB 11.4+/MySQL 8.4 generate defaults); "
+            "restart and verify with SHOW VARIABLES LIKE 'have_ssl'."),
+    "6.2": (HIGH, "Remote accounts that do not require TLS can be sniffed or downgraded.",
+            "ALTER USER '<user>'@'<host>' REQUIRE SSL;  (or REQUIRE X509 for client-certificate auth)."),
+    "6.3": (MED, "Replication without server-certificate verification is open to man-in-the-middle attacks.",
+            "CHANGE MASTER TO MASTER_SSL=1, MASTER_SSL_VERIFY_SERVER_CERT=1;  (MySQL 8.0.23+: CHANGE REPLICATION SOURCE TO "
+            "SOURCE_SSL=1, SOURCE_SSL_VERIFY_SERVER_CERT=1;)"),
+    "6.4": (LOW, "Keeping replication credentials in master.info files exposes them on disk; TABLE storage is crash-safe.",
+            "Set master_info_repository=TABLE (and relay_log_info_repository=TABLE) " + _CNF + "."),
+    "6.5": (HIGH, "A replication account with SUPER or a wildcard host is a high-value, over-privileged target.",
+            "Recreate the replication user bound to the replica's address with only REPLICATION SLAVE."),
+    "6.6": (LOW, "With name resolution on, access control depends on DNS, which can be spoofed and slows connections.",
+            "Set skip_name_resolve=ON " + _CNF + " and make sure all accounts use IP addresses, not hostnames."),
+}
+
+
+def finding_meta(cid, ctx, fallback_fix):
+    sev, desc, fix = META.get(cid, (INFO, "", fallback_fix))
+    if isinstance(fix, dict):
+        fix = fix["mariadb" if ctx.mariadb else "mysql"]
+    return sev, desc, fix
+
 # ------------------------------------------------------------------ runner
 def run_checks(ctx):
     results = []
@@ -602,9 +739,10 @@ def run_checks(ctx):
                 status, detail = ERROR, [f"SQL error: {e}"]
             except Exception as e:  # keep auditing even if one check breaks
                 status, detail = ERROR, [f"{type(e).__name__}: {e}"]
+        sev, desc, fix = finding_meta(c["id"], ctx, c["remediation"])
         results.append(dict(id=c["id"], title=c["title"], section=c["section"], level=c["level"],
-                            status=status, detail=detail,
-                            remediation=c["remediation"] if status in (FAIL, REVIEW) else ""))
+                            status=status, detail=detail, severity=sev, description=desc,
+                            remediation=fix if status in (FAIL, REVIEW) else ""))
     return results
 
 
@@ -612,6 +750,8 @@ def summarize(results):
     s = {k: 0 for k in (PASS, FAIL, REVIEW, SKIP, ERROR)}
     for r in results:
         s[r["status"]] += 1
+    s["by_severity"] = {k: sum(1 for r in results if r["status"] == FAIL and r["severity"] == k)
+                        for k in SEV_ORDER}
     scored = s[PASS] + s[FAIL]
     s["score"] = round(100.0 * s[PASS] / scored, 1) if scored else 0.0
     return s
@@ -621,56 +761,96 @@ def summarize(results):
 COLORS = {PASS: "\033[32m", FAIL: "\033[31m", REVIEW: "\033[33m", SKIP: "\033[90m", ERROR: "\033[35m"}
 
 
+SEV_COLORS = {CRIT: "\033[1;31m", HIGH: "\033[31m", MED: "\033[33m", LOW: "\033[36m", INFO: "\033[90m"}
+
+
 def render_text(meta, results, summary, color=False):
+    import textwrap
+
     def c(status):
         return f"{COLORS[status]}{status:<7}\033[0m" if color else f"{status:<7}"
+
+    def sev(v):
+        return f"{SEV_COLORS[v]}{v}\033[0m" if color else v
+
+    def wrap(label, text):
+        pad = " " * 13
+        return textwrap.fill(f"{label}: {text}", width=78, initial_indent=pad, subsequent_indent=pad + "  ")
+
+    mode = "local (OS checks included)" if meta["local"] else "remote/managed (OS checks skipped)"
     out = ["=" * 78, "MySQL / MariaDB CIS Configuration Audit", "=" * 78,
            f"Target   : {meta['target']}", f"Edition  : {meta['flavor']} (detected: {meta['detected']})",
            f"Version  : {meta['version']}",
-           f"Account  : {meta['user']}", f"Date     : {meta['date']}",
-           f"Mode     : {'local (OS checks included)' if meta['local'] else 'remote (OS checks skipped)'}", ""]
+           f"Account  : {meta['user']}", f"Date     : {meta['date']}", f"Mode     : {mode}"]
+    out += [f"WARNING  : {w}" for w in meta["warnings"]] + [""]
     section = None
     for r in results:
         if r["section"] != section:
             section = r["section"]
             out += ["", section, "-" * len(section)]
         out.append(f"[{c(r['status'])}] {r['id']:<5} {r['title']}")
-        for d in r["detail"]:
-            out.append(f"           {d}")
+        if r["status"] in (FAIL, REVIEW, ERROR):
+            out.append(f"{' ' * 13}Severity   : {sev(r['severity'])}")
+            if r["description"]:
+                out.append(wrap("Description", r["description"]))
+        for i, d in enumerate(r["detail"]):
+            lead = "Evidence    : " if (i == 0 and r["status"] in (FAIL, REVIEW, ERROR)) else "  "
+            out.append(f"{' ' * 13}{lead}{d}" if lead.strip() else f"{' ' * 13}{d}")
         if r["remediation"]:
-            out.append(f"           Fix: {r['remediation']}")
+            out.append(wrap("Remediation", r["remediation"]))
+    bs = summary["by_severity"]
     out += ["", "=" * 78,
             f"PASS {summary[PASS]}  FAIL {summary[FAIL]}  REVIEW {summary[REVIEW]}  "
             f"SKIPPED {summary[SKIP]}  ERROR {summary[ERROR]}",
+            "Failed findings by severity: " + "  ".join(f"{k} {v}" for k, v in bs.items()),
             f"Compliance score (PASS / scored): {summary['score']}%", "=" * 78]
     return "\n".join(out)
 
 
 def render_html(meta, results, summary):
     colors = {PASS: "#1a7f37", FAIL: "#cf222e", REVIEW: "#9a6700", SKIP: "#6e7781", ERROR: "#8250df"}
+    sevc = {CRIT: "#82071e", HIGH: "#cf222e", MED: "#bf8700", LOW: "#0969da", INFO: "#6e7781"}
+    esc = html.escape
     rows, section = [], None
     for r in results:
         if r["section"] != section:
             section = r["section"]
-            rows.append(f"<tr class='sec'><td colspan='4'>{html.escape(section)}</td></tr>")
-        det = "".join(f"<div>{html.escape(d)}</div>" for d in r["detail"])
+            rows.append(f"<tr class='sec'><td colspan='5'>{esc(section)}</td></tr>")
+        det = ""
+        if r["status"] in (FAIL, REVIEW, ERROR) and r["description"]:
+            det += f"<div class='lbl'>Description</div><div>{esc(r['description'])}</div>"
+        if r["detail"]:
+            det += "<div class='lbl'>Evidence</div>" + "".join(f"<div class='ev'>{esc(d)}</div>" for d in r["detail"])
         if r["remediation"]:
-            det += f"<div class='fix'>Fix: {html.escape(r['remediation'])}</div>"
-        rows.append(f"<tr><td>{r['id']}</td><td>{html.escape(r['title'])}<br><small>{r['level']}</small></td>"
+            det += f"<div class='lbl'>Remediation</div><div class='fix'>{esc(r['remediation'])}</div>"
+        sv = (f"<span class='badge' style='background:{sevc[r['severity']]}'>{r['severity']}</span>"
+              if r["status"] in (FAIL, REVIEW, ERROR) else "<span class='na'>&ndash;</span>")
+        rows.append(f"<tr class='r {r['status']}'><td>{r['id']}</td>"
+                    f"<td>{esc(r['title'])}<br><small>{r['level']}</small></td><td>{sv}</td>"
                     f"<td style='color:{colors[r['status']]};font-weight:600'>{r['status']}</td><td>{det}</td></tr>")
+    bs = summary["by_severity"]
+    sev_cards = "".join(f"<span class='badge' style='background:{sevc[k]}'>{k} {v}</span> " for k, v in bs.items())
+    warn = "".join(f"<p class='warn'>&#9888; {esc(w)}</p>" for w in meta["warnings"])
     return f"""<!doctype html><meta charset="utf-8"><title>MySQL CIS Audit</title>
 <style>body{{font:14px system-ui,sans-serif;margin:2rem;color:#1f2328}}table{{border-collapse:collapse;width:100%}}
 td,th{{border:1px solid #d0d7de;padding:6px 10px;vertical-align:top;text-align:left}}.sec td{{background:#f6f8fa;font-weight:600}}
-.fix{{color:#57606a;font-style:italic}}.cards span{{display:inline-block;margin-right:1.2rem;font-size:1.1rem}}</style>
+.lbl{{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:#57606a;margin-top:6px}}
+.fix{{background:#f6f8fa;border-left:3px solid #1a7f37;padding:4px 8px}}.ev{{font-family:ui-monospace,monospace;font-size:12px}}
+.badge{{display:inline-block;color:#fff;border-radius:10px;padding:1px 9px;font-size:12px;font-weight:600}}
+.cards span{{display:inline-block;margin-right:1.2rem;font-size:1.1rem}}.cards .badge{{margin-right:.4rem;font-size:13px}}
+.warn{{color:#9a6700}}.na{{color:#8c959f}}label{{margin-right:1rem}}</style>
 <h1>MySQL / MariaDB CIS Configuration Audit</h1>
-<p>Target <b>{html.escape(meta['target'])}</b> &middot; {html.escape(meta['flavor'])} (detected: {html.escape(meta['detected'])}) {html.escape(meta['version'])}
-&middot; account <b>{html.escape(meta['user'])}</b> &middot; {meta['date']}</p>
+<p>Target <b>{esc(meta['target'])}</b> &middot; {esc(meta['flavor'])} (detected: {esc(meta['detected'])}) {esc(meta['version'])}
+&middot; account <b>{esc(meta['user'])}</b> &middot; {meta['date']}</p>{warn}
 <p class="cards"><span style="color:{colors[PASS]}">PASS {summary[PASS]}</span>
 <span style="color:{colors[FAIL]}">FAIL {summary[FAIL]}</span>
 <span style="color:{colors[REVIEW]}">REVIEW {summary[REVIEW]}</span>
 <span style="color:{colors[SKIP]}">SKIPPED {summary[SKIP]}</span>
 <span><b>Score {summary['score']}%</b></span></p>
-<table><tr><th>ID</th><th>Check</th><th>Status</th><th>Details</th></tr>{''.join(rows)}</table>"""
+<p class="cards">Failed findings: {sev_cards}</p>
+<p><label><input type="checkbox" id="hp" checked> Show only findings (hide PASS / SKIPPED)</label></p>
+<table><tr><th>ID</th><th>Check</th><th>Severity</th><th>Status</th><th>Details</th></tr>{''.join(rows)}</table>
+<script>var hp=document.getElementById('hp');function ap(){{document.querySelectorAll('tr.PASS,tr.SKIPPED').forEach(function(r){{r.style.display=hp.checked?'none':''}})}};hp.onchange=ap;ap();</script>"""
 
 
 # -------------------------------------------------------------------- main
