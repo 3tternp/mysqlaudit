@@ -712,7 +712,20 @@ def main():
     try:
         conn = pymysql.connect(**kw)
     except pymysql.Error as e:
-        sys.exit(f"Connection failed: {e}")
+        msg = f"Connection failed: {e}"
+        if e.args and e.args[0] == 1698:
+            msg += ("\n\nThis account authenticates through the Unix socket (unix_socket / auth_socket), so a password"
+                    "\nover TCP is refused. Either:"
+                    "\n  1) run as the OS root user over the socket:"
+                    "\n       sudo python3 mysql_cis_audit.py -S /run/mysqld/mysqld.sock -u root -e <edition>"
+                    "\n     (socket path: `mysql -e \"SELECT @@socket\"`; commonly /run/mysqld/mysqld.sock or /var/run/mysqld/mysqld.sock)"
+                    "\n  2) or create a dedicated audit account that uses a password:"
+                    "\n       CREATE USER 'auditor'@'localhost' IDENTIFIED BY '<password>';"
+                    "\n       GRANT SELECT ON mysql.* TO 'auditor'@'localhost';"
+                    "\n       GRANT SHOW DATABASES, PROCESS ON *.* TO 'auditor'@'localhost';")
+        elif e.args and e.args[0] == 1045:
+            msg += "\n\nWrong username/password, or the account is not allowed from this host."
+        sys.exit(msg)
 
     local = not args.remote and (bool(args.socket) or args.host in ("127.0.0.1", "localhost", "::1", socket.gethostname()))
     ctx = Ctx(conn, local and not EDITIONS[edition][2], edition)
