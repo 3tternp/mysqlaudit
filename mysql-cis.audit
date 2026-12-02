@@ -1,0 +1,400 @@
+-- Audit rulebase for mysql-audit.nse, covering MySQL and MariaDB.
+-- Based on the CIS MySQL benchmark (see "mysql cis.txt"), adapted for MariaDB.
+--
+-- Available in this file (provided by mysql-audit.nse):
+--   FLAVOR / IS_MARIADB / IS_MYSQL   detected server flavor
+--   VERSION                          full version string
+--   ctx.ge(maj, min, patch)          true if server version >= given version
+-- Test fields:
+--   id, desc, sql (string | list | function(ctx)), check(rowstab, ctx)
+--   flavor (optional) "mysql" or "mariadb" (or a list) to restrict a rule
+
+TEMPLATE_NAME = "CIS MySQL/MariaDB Benchmarks"
+
+-- ---------------------------------------------------------------- helpers
+local function rows(r)
+	return (r and r.rows) or r or {}
+end
+
+local function users_of(r)
+	local out = {}
+	for _, row in ipairs(rows(r)) do
+		table.insert(out, ("%s@%s"):format(tostring(row[1] or ""), tostring(row[2] or "")))
+	end
+	return out
+end
+
+-- Pass when the query returns no rows; otherwise list the offending users.
+local function none_expected(msg)
+	return function(rowstab)
+		local u = users_of(rowstab[1])
+		if #u == 0 then return { status = true } end
+		return { status = false, result = { msg, u } }
+	end
+end
+
+-- Value of a "SHOW VARIABLES" style (name, value) result, or nil.
+local function var_value(r)
+	local t = rows(r)
+	return t[1] and t[1][2]
+end
+
+local SYSTEM_USERS = "'root','mysql.sys','mysql.session','mysql.infoschema','mariadb.sys'"
+
+local function priv_test(id, col, name)
+	test {
+		id = id,
+		desc = ("Do not grant %s privileges to non Admin users"):format(name),
+		sql = ("SELECT user, host FROM mysql.user WHERE %s = 'Y' AND user NOT IN (%s)"):format(col, SYSTEM_USERS),
+		check = none_expected(("The following users were found having the %s privilege"):format(name)),
+	}
+end
+
+-- ------------------------------------------------------------ version/info
+test {
+	id = "1.1",
+	desc = "Server flavor and version",
+	sql = "SELECT @@version, @@version_comment",
+	check = function(rowstab)
+		local r = rows(rowstab[1])[1] or {}
+		return { review = true, result = { ("Flavor: %s"):format(FLAVOR), ("Version: %s"):format(tostring(r[1])), ("Comment: %s"):format(tostring(r[2])) } }
+	end,
+}
+
+test {
+	id = "1.2",
+	desc = "Ensure latest security patches are applied",
+	sql = "SELECT @@version",
+	check = function(rowstab)
+		local r = rows(rowstab[1])[1] or {}
+		return { review = true, result = { "Verify that this version is still supported and fully patched", "Version: " .. tostring(r[1]) } }
+	end,
+}
+
+-- ------------------------------------------------------------ general
+test {
+	id = "3.1",
+	desc = "Ensure the 'test' database is not installed",
+	sql = "SHOW DATABASES LIKE 'test'",
+	check = function(rowstab)
+		return { status = #rows(rowstab[1]) == 0 }
+	end,
+}
+
+test {
+	id = "3.2",
+	desc = "Ensure 'local_infile' is disabled",
+	sql = "SHOW VARIABLES WHERE Variable_name = 'local_infile'",
+	check = function(rowstab)
+		local v = var_value(rowstab[1])
+		return { status = v ~= nil and (v == "OFF" or v == "0") }
+	end,
+}
+
+test {
+	id = "3.3",
+	desc = "Ensure mysqld is not started with --skip-grant-tables",
+	sql = "SHOW VARIABLES WHERE Variable_name = 'skip_grant_tables'",
+	check = function(rowstab)
+		local v = var_value(rowstab[1])
+		return { status = v == nil or v == "OFF" or v == "0" }
+	end,
+}
+
+test {
+	id = "3.4",
+	desc = "Ensure symbolic links are disabled (have_symlink)",
+	sql = "SHOW VARIABLES LIKE 'have_symlink'",
+	check = function(rowstab)
+		local v = var_value(rowstab[1])
+		if v == nil then return { review = true, result = "have_symlink is not exposed by this server" } end
+		return { status = v == "DISABLED" }
+	end,
+}
+
+test {
+	id = "3.5",
+	desc = "Ensure the 'daemon_memcached' plugin is disabled",
+	flavor = "mysql",
+	sql = "SELECT PLUGIN_NAME FROM information_schema.plugins WHERE PLUGIN_NAME = 'daemon_memcached'",
+	check = function(rowstab)
+		return { status = #rows(rowstab[1]) == 0 }
+	end,
+}
+
+test {
+	id = "3.6",
+	desc = "Ensure 'secure_file_priv' is not empty",
+	sql = "SHOW GLOBAL VARIABLES WHERE Variable_name = 'secure_file_priv'",
+	check = function(rowstab)
+		local t = rows(rowstab[1])
+		if #t == 0 then
+			return { review = true, result = "secure_file_priv is not available on this version" }
+		end
+		local v = t[1][2]
+		-- NULL (disabled) or a path are both acceptable; empty string is not
+		return { status = v ~= "" }
+	end,
+}
+
+test {
+	id = "3.7",
+	desc = "Ensure 'sql_mode' contains 'STRICT_ALL_TABLES' (or STRICT_TRANS_TABLES)",
+	sql = "SELECT @@global.sql_mode",
+	check = function(rowstab)
+		local m = (rows(rowstab[1])[1] or {})[1] or ""
+		return { status = m:find("STRICT_ALL_TABLES", 1, true) ~= nil or m:find("STRICT_TRANS_TABLES", 1, true) ~= nil,
+		         result = "sql_mode: " .. m }
+	end,
+}
+
+test {
+	id = "3.8",
+	desc = "Ensure 'sql_mode' contains 'NO_AUTO_CREATE_USER'",
+	sql = "SELECT @@global.sql_mode",
+	check = function(rowstab, ctx)
+		local m = (rows(rowstab[1])[1] or {})[1] or ""
+		-- Removed in MySQL 8.0 (always on); deprecated in MariaDB 10.x
+		if (IS_MYSQL and ctx.ge(8, 0, 0)) then
+			return { review = true, result = "NO_AUTO_CREATE_USER was removed in MySQL 8.0" }
+		end
+		return { status = m:find("NO_AUTO_CREATE_USER", 1, true) ~= nil }
+	end,
+}
+
+-- ------------------------------------------------------------ logging
+test {
+	id = "4.1",
+	desc = "Ensure 'log_error' is not empty",
+	sql = "SHOW VARIABLES LIKE 'log_error'",
+	check = function(rowstab)
+		local v = var_value(rowstab[1])
+		return { status = v ~= nil and v ~= "" , result = v and ("log_error: " .. v) or nil }
+	end,
+}
+
+test {
+	id = "4.2",
+	desc = "Ensure 'log_error_verbosity' is not set to '1'",
+	flavor = "mysql",
+	sql = "SHOW GLOBAL VARIABLES LIKE 'log_error_verbosity'",
+	check = function(rowstab)
+		local v = var_value(rowstab[1])
+		if v == nil then return { review = true, result = "log_error_verbosity is not available on this version" } end
+		return { status = tonumber(v) ~= nil and tonumber(v) >= 2 }
+	end,
+}
+
+test {
+	id = "4.2",
+	desc = "Ensure 'log_warnings' is at least '2'",
+	flavor = "mariadb",
+	sql = "SHOW GLOBAL VARIABLES LIKE 'log_warnings'",
+	check = function(rowstab)
+		local v = tonumber(var_value(rowstab[1]))
+		return { status = v ~= nil and v >= 2 }
+	end,
+}
+
+test {
+	id = "4.3",
+	desc = "Ensure an audit plugin is active (audit_log / server_audit)",
+	sql = "SELECT PLUGIN_NAME FROM information_schema.plugins WHERE PLUGIN_STATUS = 'ACTIVE' AND (PLUGIN_NAME IN ('server_audit','audit_log','SERVER_AUDIT') OR PLUGIN_TYPE = 'AUDIT')",
+	check = function(rowstab)
+		local t = rows(rowstab[1])
+		if #t > 0 then return { status = true } end
+		return { status = false, result = IS_MARIADB and "Consider the MariaDB Audit Plugin (server_audit)" or "Consider an audit plugin (e.g. audit_log)" }
+	end,
+}
+
+-- ------------------------------------------------------------ accounts
+test {
+	id = "5.1",
+	desc = "Ensure passwords are set for all accounts",
+	sql = function(ctx)
+		if IS_MARIADB then
+			-- Accounts using unix_socket/ed25519/etc. legitimately have an empty Password column
+			return "SELECT user, host FROM mysql.user WHERE (Password = '' OR Password IS NULL) AND (plugin = '' OR plugin = 'mysql_native_password')"
+		elseif ctx.ge(5, 7, 6) then
+			return "SELECT user, host FROM mysql.user WHERE authentication_string = '' AND plugin NOT IN ('auth_socket','unix_socket')"
+		end
+		return "SELECT user, host FROM mysql.user WHERE password = ''"
+	end,
+	check = none_expected("The following accounts have no password"),
+}
+
+test {
+	id = "5.2",
+	desc = "Ensure no anonymous accounts exist",
+	sql = "SELECT user, host FROM mysql.user WHERE user = ''",
+	check = none_expected("The following anonymous accounts were found"),
+}
+
+test {
+	id = "5.3",
+	desc = "Ensure no users have wildcard hostnames",
+	sql = "SELECT user, host FROM mysql.user WHERE host = '%'",
+	check = none_expected("The following users were found with wildcards in hostname"),
+}
+
+test {
+	id = "5.4",
+	desc = "Ensure the 'default_password_lifetime' is <= 90",
+	sql = "SHOW VARIABLES LIKE 'default_password_lifetime'",
+	check = function(rowstab)
+		local v = tonumber(var_value(rowstab[1]))
+		if v == nil then return { review = true, result = "default_password_lifetime is not available on this version" } end
+		return { status = v > 0 and v <= 90, result = "default_password_lifetime: " .. v }
+	end,
+}
+
+test {
+	id = "5.5",
+	desc = "Ensure password complexity is in place",
+	sql = function()
+		if IS_MARIADB then
+			return "SELECT PLUGIN_NAME FROM information_schema.plugins WHERE PLUGIN_STATUS = 'ACTIVE' AND PLUGIN_NAME IN ('simple_password_check','cracklib_password_check')"
+		end
+		return "SHOW VARIABLES LIKE 'validate_password%'"
+	end,
+	check = function(rowstab)
+		local t = rows(rowstab[1])
+		if #t > 0 then return { status = true } end
+		return { status = false, result = IS_MARIADB and "Enable simple_password_check or cracklib_password_check" or "Enable the validate_password plugin/component" }
+	end,
+}
+
+test {
+	id = "5.6",
+	desc = "Ensure the mysql database is only accessible by admin users",
+	sql = "SELECT user, host FROM mysql.db WHERE db = 'mysql' AND (Select_priv = 'Y' OR Insert_priv = 'Y' OR Update_priv = 'Y' OR Delete_priv = 'Y' OR Create_priv = 'Y' OR Drop_priv = 'Y')",
+	check = none_expected("Verify the following users that have access to the mysql database"),
+}
+
+-- ------------------------------------------------------------ privileges
+priv_test("6.1", "File_priv", "FILE")
+priv_test("6.2", "Process_priv", "PROCESS")
+priv_test("6.3", "Super_priv", "SUPER")
+priv_test("6.4", "Shutdown_priv", "SHUTDOWN")
+priv_test("6.5", "Create_user_priv", "CREATE USER")
+priv_test("6.6", "Reload_priv", "RELOAD")
+priv_test("6.7", "Grant_priv", "GRANT")
+
+test {
+	id = "6.8",
+	desc = "Ensure 'repl_slave_priv' is not set for non-replication users",
+	sql = "SELECT user, host FROM mysql.user WHERE Repl_slave_priv = 'Y'",
+	check = function(rowstab)
+		local u = users_of(rowstab[1])
+		if #u == 0 then return { status = true } end
+		return { review = true, result = { "Verify these are replication users only", u } }
+	end,
+}
+
+test {
+	id = "6.9",
+	desc = "Ensure DML/DDL grants are limited to specific databases and users",
+	sql = "SELECT user, host, db FROM mysql.db WHERE db IN ('*','%') AND (Select_priv='Y' OR Insert_priv='Y' OR Update_priv='Y' OR Delete_priv='Y' OR Create_priv='Y' OR Drop_priv='Y' OR Alter_priv='Y')",
+	check = function(rowstab)
+		local t = rows(rowstab[1])
+		if #t == 0 then return { status = true } end
+		local out = {}
+		for _, r in ipairs(t) do table.insert(out, ("%s@%s on %s"):format(r[1], r[2], r[3])) end
+		return { status = false, result = { "Grants on all databases were found", out } }
+	end,
+}
+
+-- ------------------------------------------------------------ SSL / network
+test {
+	id = "7.1",
+	desc = "Ensure 'have_ssl' is set to 'YES'",
+	sql = "SHOW VARIABLES WHERE Variable_name IN ('have_ssl','have_openssl')",
+	check = function(rowstab)
+		local t = rows(rowstab[1])
+		if #t == 0 then return { review = true, result = "have_ssl is not exposed; check the ssl_* variables manually" } end
+		for _, r in ipairs(t) do
+			if r[2] == "YES" then return { status = true } end
+		end
+		return { status = false }
+	end,
+}
+
+test {
+	id = "7.2",
+	desc = "Ensure 'ssl_type' is set for all remote users",
+	sql = "SELECT user, host FROM mysql.user WHERE host NOT IN ('::1','127.0.0.1','localhost') AND (ssl_type IS NULL OR ssl_type = '')",
+	check = none_expected("The following remote users do not require SSL"),
+}
+
+test {
+	id = "7.3",
+	desc = "Ensure 'MASTER_SSL_VERIFY_SERVER_CERT' is enabled",
+	flavor = "mysql",
+	sql = "SELECT ssl_verify_server_cert FROM mysql.slave_master_info",
+	check = function(rowstab)
+		for _, r in ipairs(rows(rowstab[1])) do
+			if r[1] ~= "1" then return { status = false } end
+		end
+		return { status = true }
+	end,
+}
+
+test {
+	id = "7.3",
+	desc = "Ensure 'MASTER_SSL_VERIFY_SERVER_CERT' is enabled for replication (manual check)",
+	flavor = "mariadb",
+	sql = "SHOW GLOBAL VARIABLES LIKE 'ssl_ca'",
+	check = function()
+		return { review = true, result = "Run SHOW SLAVE STATUS and verify Master_SSL_Verify_Server_Cert = Yes (MariaDB has no mysql.slave_master_info)" }
+	end,
+}
+
+test {
+	id = "7.4",
+	desc = "Ensure 'master_info_repository' is set to 'TABLE'",
+	flavor = "mysql",
+	sql = "SHOW GLOBAL VARIABLES LIKE 'master_info_repository'",
+	check = function(rowstab)
+		local v = var_value(rowstab[1])
+		if v == nil then return { review = true, result = "master_info_repository is not available on this version" } end
+		return { status = v == "TABLE" }
+	end,
+}
+
+test {
+	id = "7.5",
+	desc = "Ensure 'skip_name_resolve' is enabled",
+	sql = "SHOW VARIABLES LIKE 'skip_name_resolve'",
+	check = function(rowstab)
+		local v = var_value(rowstab[1])
+		return { status = v == "ON" or v == "1" }
+	end,
+}
+
+-- ------------------------------------------------------------ MariaDB-specific
+test {
+	id = "8.1",
+	desc = "Ensure the old (pre-4.1) password hashing is disabled",
+	flavor = "mariadb",
+	sql = "SHOW VARIABLES LIKE 'old_passwords'",
+	check = function(rowstab)
+		local v = var_value(rowstab[1])
+		return { status = v == nil or v == "OFF" or v == "0" }
+	end,
+}
+
+test {
+	id = "8.2",
+	desc = "Ensure no users use the insecure mysql_old_password plugin",
+	flavor = "mariadb",
+	sql = "SELECT user, host FROM mysql.user WHERE plugin = 'mysql_old_password'",
+	check = none_expected("The following users use mysql_old_password"),
+}
+
+test {
+	id = "8.3",
+	desc = "Ensure the 'mysql.global_priv' root account is not exposed remotely",
+	flavor = "mariadb",
+	sql = "SELECT user, host FROM mysql.user WHERE user IN ('root','mariadb.sys') AND host NOT IN ('localhost','127.0.0.1','::1')",
+	check = none_expected("The following admin accounts accept remote connections"),
+}
