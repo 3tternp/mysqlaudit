@@ -139,8 +139,11 @@ def _(ctx):
     for p in glob.glob("/proc/[0-9]*/comm"):
         try:
             if open(p).read().strip() in ("mysqld", "mariadbd"):
-                users.add(pwd.getpwuid(os.stat(p).st_uid).pw_name)
-        except (OSError, KeyError):
+                # real UID from status (the /proc file owner is root for non-dumpable processes)
+                for line in open(os.path.dirname(p) + "/status"):
+                    if line.startswith("Uid:"):
+                        users.add(pwd.getpwuid(int(line.split()[1])).pw_name)
+        except (OSError, KeyError, ValueError):
             pass
     if not users:
         return res(REVIEW, "mysqld process not visible")
@@ -401,7 +404,7 @@ def _(ctx):
        remediation="MariaDB: INSTALL SONAME 'server_audit'. MySQL: enable audit_log.")
 def _(ctx):
     rows = ctx.query("SELECT PLUGIN_NAME FROM information_schema.plugins WHERE PLUGIN_STATUS='ACTIVE' "
-                     "AND (PLUGIN_TYPE='AUDIT' OR PLUGIN_NAME IN ('server_audit','audit_log'))")
+                     "AND PLUGIN_NAME IN ('server_audit','audit_log','audit_log_filter','SERVER_AUDIT')")
     return ok(bool(rows), [r[0] for r in rows] or "No active audit plugin")
 
 
@@ -499,6 +502,8 @@ def _(ctx):
         rows = ctx.query("SELECT ssl_verify_server_cert FROM mysql.slave_master_info")
     except pymysql.Error:
         return res(SKIP, "replication tables not available")
+    if not rows:
+        return res(SKIP, "replication is not configured")
     return ok(all(str(r[0]) == "1" for r in rows))
 
 
