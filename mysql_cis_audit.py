@@ -443,8 +443,8 @@ def _(ctx):
 @check("4.3", "Log verbosity is not minimal", SEC_LOG,
        remediation="MySQL: log_error_verbosity=2 or 3. MariaDB: log_warnings=2.")
 def _(ctx):
-    if ctx.mariadb:
-        v = ctx.var("log_warnings")
+    if ctx.mariadb or not ctx.ge(5, 7, 0):
+        v = ctx.var("log_warnings")  # MariaDB and MySQL < 5.7 have no log_error_verbosity
         return ok(v is not None and int(v) >= 2, f"log_warnings={v}")
     v = ctx.var("log_error_verbosity")
     if v is None:
@@ -572,7 +572,7 @@ def _(ctx):
     if ctx.mariadb:
         return res(SKIP, "not applicable to MariaDB")
     v = ctx.var("master_info_repository")
-    return res(SKIP, "not available (removed in MySQL 8.0.23+)") if v is None else ok(v == "TABLE", f"{v}")
+    return res(SKIP, "not available on this version (added in 5.6, removed in 8.0.23)") if v is None else ok(v == "TABLE", f"{v}")
 
 
 @check("6.5", "Replication users do not have SUPER or wildcard hosts", SEC_NET,
