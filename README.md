@@ -13,6 +13,11 @@ Or non-interactively:
 python3 mysql_cis_audit.py -H 10.0.0.5 -u auditor --html report.html --json report.json
 ```
 
+You must tell the tool which **edition** you are auditing (`-e/--edition`: `mysql`, `mariadb`, `percona`,
+`aurora`, `rds-mariadb`, `cloudsql`, `azure`, `other`). If omitted it asks interactively; in non-interactive runs it is
+required. Managed editions automatically skip OS-level checks. If the declared edition contradicts what the server
+reports (e.g. you pick `mysql` but it is MariaDB), the tool warns and uses the rule set that matches the server.
+
 The tool connects, detects **MySQL vs MariaDB** and the version, runs the CIS-based checks and prints a
 report (PASS / FAIL / REVIEW / SKIPPED) with a compliance score and a fix for each finding.
 `--html`, `--json` and `--text` write the report to a file. The exit code is 1 if any check FAILs.

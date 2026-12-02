@@ -36,17 +36,69 @@ SYSTEM_USERS = ("root", "mysql.sys", "mysql.session", "mysql.infoschema",
 
 
 # --------------------------------------------------------------------- core
+# Editions the user can declare. "family" selects which rule set applies.
+EDITIONS = {
+    "mysql":   ("MySQL (Oracle / community)", "mysql", False),
+    "mariadb": ("MariaDB", "mariadb", False),
+    "percona": ("Percona Server for MySQL", "mysql", False),
+    "aurora":  ("Amazon Aurora MySQL / RDS for MySQL (managed)", "mysql", True),
+    "rds-mariadb": ("Amazon RDS for MariaDB (managed)", "mariadb", True),
+    "cloudsql": ("Google Cloud SQL for MySQL (managed)", "mysql", True),
+    "azure":   ("Azure Database for MySQL (managed)", "mysql", True),
+    "other":   ("Other MySQL-compatible server", "mysql", False),
+}
+
+
+def detect_edition(version, comment):
+    low = (version + " " + (comment or "")).lower()
+    if "mariadb" in low:
+        return "mariadb"
+    if "percona" in low:
+        return "percona"
+    return "mysql"
+
+
+def ask_edition():
+    print("Which database edition are you auditing?")
+    keys = list(EDITIONS)
+    for i, k in enumerate(keys, 1):
+        print(f"  {i}) {k:<12} {EDITIONS[k][0]}")
+    while True:
+        a = input(f"Edition [1-{len(keys)} or name]: ").strip().lower()
+        if a in EDITIONS:
+            return a
+        if a.isdigit() and 1 <= int(a) <= len(keys):
+            return keys[int(a) - 1]
+        print("  invalid choice")
+
+
 class Ctx:
-    def __init__(self, conn, local):
+    def __init__(self, conn, local, edition):
         self.conn = conn
         self.local = local
+        self.edition_requested = edition
+        self.warnings = []
         self._vars = {}
         self.version_string, self.comment = self.query("SELECT @@version, @@version_comment")[0]
         m = re.match(r"(?:5\.5\.5-)?(\d+)\.(\d+)\.(\d+)", self.version_string)
         self.version = tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
         low = (self.version_string + " " + (self.comment or "")).lower()
-        self.mariadb = "mariadb" in low
-        self.flavor = "MariaDB" if self.mariadb else ("Percona Server" if "percona" in low else "MySQL")
+        self.edition_detected = detect_edition(self.version_string, self.comment)
+        label, family, managed = EDITIONS[edition]
+        detected_family = "mariadb" if self.edition_detected == "mariadb" else "mysql"
+        if family != detected_family:
+            self.warnings.append(
+                f"You declared edition '{edition}' but the server identifies as "
+                f"{self.edition_detected} ({self.version_string}); using the {self.edition_detected} rule set.")
+            family = detected_family
+            edition = self.edition_detected  # report what was actually audited
+            label = EDITIONS[edition][0]
+        elif edition in ("mysql", "percona") and self.edition_detected != edition:
+            self.warnings.append(f"Declared edition '{edition}' differs from detected '{self.edition_detected}'.")
+        self.managed = managed
+        self.mariadb = family == "mariadb"
+        self.edition = edition
+        self.flavor = label
 
     def ge(self, *v):
         return self.version >= tuple(v)
@@ -573,7 +625,8 @@ def render_text(meta, results, summary, color=False):
     def c(status):
         return f"{COLORS[status]}{status:<7}\033[0m" if color else f"{status:<7}"
     out = ["=" * 78, "MySQL / MariaDB CIS Configuration Audit", "=" * 78,
-           f"Target   : {meta['target']}", f"Server   : {meta['flavor']} {meta['version']}",
+           f"Target   : {meta['target']}", f"Edition  : {meta['flavor']} (detected: {meta['detected']})",
+           f"Version  : {meta['version']}",
            f"Account  : {meta['user']}", f"Date     : {meta['date']}",
            f"Mode     : {'local (OS checks included)' if meta['local'] else 'remote (OS checks skipped)'}", ""]
     section = None
@@ -610,7 +663,7 @@ def render_html(meta, results, summary):
 td,th{{border:1px solid #d0d7de;padding:6px 10px;vertical-align:top;text-align:left}}.sec td{{background:#f6f8fa;font-weight:600}}
 .fix{{color:#57606a;font-style:italic}}.cards span{{display:inline-block;margin-right:1.2rem;font-size:1.1rem}}</style>
 <h1>MySQL / MariaDB CIS Configuration Audit</h1>
-<p>Target <b>{html.escape(meta['target'])}</b> &middot; {html.escape(meta['flavor'])} {html.escape(meta['version'])}
+<p>Target <b>{html.escape(meta['target'])}</b> &middot; {html.escape(meta['flavor'])} (detected: {html.escape(meta['detected'])}) {html.escape(meta['version'])}
 &middot; account <b>{html.escape(meta['user'])}</b> &middot; {meta['date']}</p>
 <p class="cards"><span style="color:{colors[PASS]}">PASS {summary[PASS]}</span>
 <span style="color:{colors[FAIL]}">FAIL {summary[FAIL]}</span>
@@ -632,12 +685,22 @@ def main():
     ap.add_argument("--html", metavar="FILE", help="write an HTML report")
     ap.add_argument("--json", metavar="FILE", help="write a JSON report")
     ap.add_argument("--text", metavar="FILE", help="write a plain-text report")
+    ap.add_argument("-e", "--edition", choices=list(EDITIONS), type=str.lower,
+                    help="database edition being audited (asked interactively if omitted): "
+                         + ", ".join(EDITIONS))
     ap.add_argument("--remote", action="store_true", help="treat the server as remote (skip OS-level checks)\n                  e.g. when connecting to a container or port-forward")
     ap.add_argument("--no-color", action="store_true")
     args = ap.parse_args()
 
     user = args.user or input("MySQL username: ").strip()
     password = args.password if args.password is not None else getpass.getpass("MySQL password: ")
+
+    edition = args.edition
+    if edition is None:
+        if sys.stdin.isatty():
+            edition = ask_edition()
+        else:
+            sys.exit("Database edition is required: pass --edition " + "|".join(EDITIONS))
 
     kw = dict(user=user, password=password, connect_timeout=10, read_timeout=30)
     if args.socket:
@@ -652,11 +715,14 @@ def main():
         sys.exit(f"Connection failed: {e}")
 
     local = not args.remote and (bool(args.socket) or args.host in ("127.0.0.1", "localhost", "::1", socket.gethostname()))
-    ctx = Ctx(conn, local)
+    ctx = Ctx(conn, local and not EDITIONS[edition][2], edition)
+    for w in ctx.warnings:
+        print(f"WARNING: {w}", file=sys.stderr)
     results = run_checks(ctx)
     summary = summarize(results)
-    meta = dict(target=args.socket or f"{args.host}:{args.port}", flavor=ctx.flavor,
-                version=ctx.version_string, user=user, local=local,
+    meta = dict(target=args.socket or f"{args.host}:{args.port}", flavor=ctx.flavor, edition=edition,
+                detected=ctx.edition_detected, warnings=ctx.warnings,
+                version=ctx.version_string, user=user, local=ctx.local,
                 date=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
 
     print(render_text(meta, results, summary, color=sys.stdout.isatty() and not args.no_color))
