@@ -32,7 +32,7 @@ except ImportError:
 
 PASS, FAIL, REVIEW, SKIP, ERROR = "PASS", "FAIL", "REVIEW", "SKIPPED", "ERROR"
 SYSTEM_USERS = ("root", "mysql.sys", "mysql.session", "mysql.infoschema",
-                "mariadb.sys", "debian-sys-maint", "mysql")
+                "mariadb.sys", "debian-sys-maint", "mysql", "percona.telemetry")
 
 
 # --------------------------------------------------------------------- core
@@ -46,7 +46,7 @@ class Ctx:
         self.version = tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
         low = (self.version_string + " " + (self.comment or "")).lower()
         self.mariadb = "mariadb" in low
-        self.flavor = "MariaDB" if self.mariadb else "MySQL"
+        self.flavor = "MariaDB" if self.mariadb else ("Percona Server" if "percona" in low else "MySQL")
 
     def ge(self, *v):
         return self.version >= tuple(v)
@@ -480,7 +480,14 @@ SEC_NET = "6. Network / Replication"
        remediation="Configure ssl_ca, ssl_cert and ssl_key.")
 def _(ctx):
     v = ctx.var("have_ssl") or ctx.var("have_openssl")
-    if v is None:
+    if v is None:  # have_ssl was removed in MySQL 8.4
+        try:
+            rows = ctx.query("SELECT VALUE FROM performance_schema.tls_channel_status "
+                             "WHERE CHANNEL='mysql_main' AND PROPERTY='Enabled'")
+        except pymysql.Error:
+            rows = []
+        if rows:
+            return ok(rows[0][0] == "Yes", f"TLS enabled on main channel: {rows[0][0]}")
         return res(REVIEW, "have_ssl not exposed; check ssl_* variables")
     return ok(v == "YES", f"have_ssl={v}")
 
@@ -625,6 +632,7 @@ def main():
     ap.add_argument("--html", metavar="FILE", help="write an HTML report")
     ap.add_argument("--json", metavar="FILE", help="write a JSON report")
     ap.add_argument("--text", metavar="FILE", help="write a plain-text report")
+    ap.add_argument("--remote", action="store_true", help="treat the server as remote (skip OS-level checks)\n                  e.g. when connecting to a container or port-forward")
     ap.add_argument("--no-color", action="store_true")
     args = ap.parse_args()
 
@@ -643,7 +651,7 @@ def main():
     except pymysql.Error as e:
         sys.exit(f"Connection failed: {e}")
 
-    local = bool(args.socket) or args.host in ("127.0.0.1", "localhost", "::1", socket.gethostname())
+    local = not args.remote and (bool(args.socket) or args.host in ("127.0.0.1", "localhost", "::1", socket.gethostname()))
     ctx = Ctx(conn, local)
     results = run_checks(ctx)
     summary = summarize(results)
