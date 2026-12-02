@@ -1,4 +1,33 @@
-# mysql-audit: MySQL / MariaDB security audit (Nmap NSE)
+# MySQL / MariaDB CIS configuration auditor
+
+## Quick start (standalone, no Nmap needed)
+
+```bash
+pip install -r requirements.txt
+python3 mysql_cis_audit.py            # prompts for username and password
+```
+
+Or non-interactively:
+
+```bash
+python3 mysql_cis_audit.py -H 10.0.0.5 -u auditor --html report.html --json report.json
+```
+
+The tool connects, detects **MySQL vs MariaDB** and the version, runs the CIS-based checks and prints a
+report (PASS / FAIL / REVIEW / SKIPPED) with a compliance score and a fix for each finding.
+`--html`, `--json` and `--text` write the report to a file. The exit code is 1 if any check FAILs.
+
+* Run it **on the database host** to include OS-level checks (datadir/log/key permissions, daemon user,
+  history files). Over the network those checks are reported as SKIPPED.
+* Use an account with `SELECT` on `mysql.*`, `information_schema` and `SHOW VARIABLES` (e.g. root).
+
+## Tested against
+
+MySQL 5.7.44 and 8.4.13 (plus 8.0.46), MariaDB 10.3, 10.6, 10.11, 11.4 and 11.8, Percona Server 5.7 and 8.0:
+all checks run without errors on every version (checks that do not apply to a flavor/version are SKIPPED).
+Use `--remote` to skip OS-level checks when connecting through a port-forward or to a container.
+
+## Nmap NSE version
 
 Audits a MySQL **or MariaDB** server against a CIS-style rulebase.
 The flavor and version are auto-detected after login; rules adapt their SQL or are skipped per flavor.
